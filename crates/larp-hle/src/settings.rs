@@ -185,7 +185,7 @@ pub fn legacy_open() -> bool {
     menu_open()
 }
 
-pub(super) fn menu_open() -> bool {
+pub(crate) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
 }
 
@@ -696,10 +696,24 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
+        Target::TextureDetail | Target::FirstPerson | Target::FirstPersonCycle => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        // Whole degrees (a trailing ° or "deg" allowed), to the nearest step.
+        Target::FirstPersonFov(_) => {
+            let t = text.trim().trim_end_matches("deg").trim_end_matches('°').trim();
+            // The nearest of the option's steps.
+            t.parse::<f64>().ok().filter(|v| v.is_finite()).and_then(|v| {
+                s.choices.iter().map(|c| c.value).min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()))
+            })
+        }
+        Target::FirstPersonAim => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
@@ -850,6 +864,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FirstPersonAim => crate::firstperson::set_aim(value.map_or(0, |v| v as u8)),
+        Target::FirstPersonCycle => crate::firstperson::set_cycle(value == Some(1.0)),
+        Target::FirstPersonFov(kind) => {
+            FIRST_PERSON_FOV[fov_slot(kind)].store(value.map_or(0, |v| v.clamp(0.0, 255.0) as u8), Ordering::Relaxed)
+        }
         Target::Language => {
             const LANG_TAGS: [&str; 10] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
@@ -863,7 +882,29 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
+/// First-person fields of view in whole degrees (0: none set), general,
+/// ironsight and vehicle. Read on the camera's hot path (`apps/larp`
+/// `first_person_fov`).
+static FIRST_PERSON_FOV: [AtomicU8; 3] = [const { AtomicU8::new(0) }; 3];
+
+fn fov_slot(kind: larp_game::settings::FovKind) -> usize {
+    match kind {
+        larp_game::settings::FovKind::General => 0,
+        larp_game::settings::FovKind::Ironsight => 1,
+        larp_game::settings::FovKind::Vehicle => 2,
+    }
+}
+
+/// A first-person horizontal FOV at 16:9, or `None` where none is set.
+pub fn first_person_fov(kind: larp_game::settings::FovKind) -> Option<f32> {
+    let degrees = FIRST_PERSON_FOV[fov_slot(kind)].load(Ordering::Relaxed);
+    (degrees != 0).then_some(f32::from(degrees))
+}
+
 fn display_choice(target: Target, text: &str) -> String {
+    if matches!(target, Target::FirstPersonFov(_)) {
+        return format!("{text}°");
+    }
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -904,7 +945,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
-        Target::RrScale | Target::RrPreset | Target::VramLimit | Target::TextureBias | Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::RrScale | Target::RrPreset | Target::VramLimit | Target::TextureBias | Target::Language | Target::FirstPerson | Target::FirstPersonAim | Target::FirstPersonCycle | Target::FirstPersonFov(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -1546,6 +1587,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FirstPersonAim
+            | Target::FirstPersonCycle
+            | Target::FirstPersonFov(_)
             | Target::Language => None,
         }
     }
@@ -1597,6 +1641,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FirstPersonAim
+            | Target::FirstPersonCycle
+            | Target::FirstPersonFov(_)
             | Target::Language => {}
         }
     }

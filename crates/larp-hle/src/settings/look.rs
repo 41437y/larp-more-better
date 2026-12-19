@@ -90,7 +90,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.controls",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            (
+                "look.section.camera",
+                &["first_person", "first_person_cycle", "first_person_aim", "first_person_fov", "first_person_fov_ironsight", "first_person_fov_vehicle", "+vehicle_auto_center"],
+            ),
             ("look.section.vehicle", &["*keyboard_driving"]),
             ("look.section.pad", &["+controls", "+mixed_input", "+prompts", "+ds_triggers"]),
         ],
@@ -483,6 +486,9 @@ enum Control {
     Switch(bool),
     /// One of a list: the value, its place ("2 / 5") and both arrows.
     Choice,
+    /// A value along a range, as a slider: how far along it is (0 to 1),
+    /// or none while the game's own value is kept.
+    Slider(Option<f32>),
 }
 
 /// A line of the list as it is laid out.
@@ -720,6 +726,10 @@ fn view(s: &State) -> View {
                                 .collect();
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
                             let control = match opt.wanted {
+                                _ if matches!(opt.def.target, larp_game::settings::Target::FirstPersonFov(_)) => {
+                                    let steps = opt.def.choices.len().saturating_sub(1).max(1) as f32;
+                                    Control::Slider(opt.wanted.map(|i| i as f32 / steps))
+                                }
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
                                 _ => Control::Choice,
                             };
@@ -1464,6 +1474,34 @@ fn draw_control(
                 c.chevron(right, mid, chevron_h, true, ink);
             }
         }
+        Control::Slider(at) => {
+            // The value at the right, the track before it (filled up to the
+            // knob), then both arrows as a list's.
+            let end = geo.x(855.0);
+            let shown = c.fitted(value, font, geo.s(260.0));
+            let text_w = c.width(&shown, font).max(geo.s(64.0));
+            c.text_right(end, mid, &shown, font, ink);
+            let x1 = end - text_w - geo.s(26.0);
+            let x0 = (label_end + geo.s(40.0)).max(geo.x(500.0));
+            if x1 - x0 >= geo.s(80.0) {
+                let ht = geo.s(8.0);
+                let rest = if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
+                c.capsule(x0, mid - ht / 2.0, x1 - x0, ht, rest);
+                let r = geo.s(11.0);
+                match at {
+                    Some(f) => {
+                        let cx = x0 + r + (x1 - x0 - 2.0 * r) * f.clamp(0.0, 1.0);
+                        c.capsule(x0, mid - ht / 2.0, (cx - x0).max(ht), ht, PINK);
+                        c.disc(cx, mid, r, IVORY);
+                        c.ring(cx, mid, r, geo.s(2.0).max(1.0), PINK);
+                    }
+                    // The game's own value: an empty track, the knob hollow at its start.
+                    None => c.ring(x0 + r, mid, r - geo.s(1.0), geo.s(2.2).max(1.0), ink),
+                }
+            }
+            c.chevron(geo.x(arrow_right - 36.0), mid, chevron_h, false, ink);
+            c.chevron(geo.x(arrow_right), mid, chevron_h, true, ink);
+        }
     }
 }
 
@@ -1880,7 +1918,7 @@ mod tests {
             title: "LARP SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
-            lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
+            lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true)), row("three", Control::Slider(Some(0.4))), row("four", Control::Slider(None))],
             picked: 1,
             help_title: "T".into(),
             help_text: "some help text that wraps".into(),

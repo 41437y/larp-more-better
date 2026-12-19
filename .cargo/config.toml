@@ -3,3 +3,9 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+# amertune: built for the PC it plays on, an Intel Core i5-12400F (Alder
+# Lake: AVX2, FMA, BMI2, no AVX-512). The binary needs such a processor;
+# for another PC, remove this block.
+[build]
+rustflags = ["-C", "target-cpu=alderlake"]

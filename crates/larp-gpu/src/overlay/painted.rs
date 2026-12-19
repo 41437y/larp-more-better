@@ -5,7 +5,10 @@
 
 mod canvas;
 mod paint;
+mod screen;
 mod small;
+
+pub(super) use screen::frame as screen_frame;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -80,6 +83,11 @@ pub(super) fn frame(presents: u64) {
     r.last_paint = now;
     let snapshot = r.snapshot(now, presents);
     let _ = r.to_paint.send(snapshot);
+}
+
+/// F12 showed or hid the counter of the frames shown.
+pub(super) fn counter(on: bool) {
+    screen::shown(on);
 }
 
 /// F9 or the menu changed the panel's size to `size`: the record goes with the panel.

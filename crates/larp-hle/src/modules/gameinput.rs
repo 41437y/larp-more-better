@@ -26,6 +26,8 @@ use crate::{HleExport, HleModule};
 
 mod feedback;
 pub mod mouse;
+mod fp_aim;
+mod fp_cycle;
 mod overlay;
 mod haptics;
 
@@ -662,7 +664,13 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
     let held = keys.iter().any(|k| k.virtual_key == F9);
     larp_gpu::overlay::perf::key(held, held && overlay::shift_held(&keys));
-    keys.retain(|k| k.virtual_key != F9);
+    // F12 alone: the counter of the frames shown (Ctrl+F12 stays the bug bundle's, which
+    // is read after this).
+    const F12: u8 = 0x7B;
+    let ctrl = keys.iter().any(|k| larp_ingame_ui::bundle::is_ctrl(k.virtual_key));
+    let f12 = keys.iter().any(|k| k.virtual_key == F12);
+    larp_gpu::overlay::perf::counter_key(f12 && !ctrl);
+    keys.retain(|k| k.virtual_key != F9 && (ctrl || k.virtual_key != F12));
     keys
 }
 
@@ -703,6 +711,8 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState], overlay: bool)
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
+    // The camera cycle's switch of the first-person view, as F7 would.
+    let held = if fp_cycle::take_switch() { held | menu::FIRST_PERSON } else { held };
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let anything = !keys.is_empty() || pad_pressed;
     menu::input_with_keys(held, anything, &raw_vks)
@@ -1128,7 +1138,19 @@ impl Hub {
         let keys = perf_key(keys);
         let keys = hdr_shot_key(keys);
         let mut keys = bug_bundle_key(keys);
+        // The camera cycle with the first-person view (F10 > Controls): the
+        // view button, before the menu takes the poll (it switches the view).
+        if let Some(pad) = pads.iter_mut().flatten().next() {
+            fp_cycle::filter(pad);
+        }
         let blocked = overlay_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input();
+        // First-person aim (F10 > Controls): the first host pad's aim, on foot only.
+        match pads.iter_mut().flatten().next() {
+            Some(pad) => *pad = fp_aim::filter(*pad, blocked),
+            None => {
+                fp_aim::filter(PadState::default(), true);
+            }
+        }
         #[cfg(windows)]
         mouse::refresh_overlay_cursor();
         if larp_gpu::framewarp::wanted() {
@@ -3139,4 +3161,10 @@ mod bench_lock_tests {
         );
         assert!(!tk_off.mapped);
     }
+}
+
+/// Hooks the title's aim state listener for the first-person aim option
+/// (`fp_aim`), if the image is build 1.0.2.1. Call before the title runs.
+pub fn install_first_person_aim(blake3_hex: &str, base: usize) {
+    fp_aim::install(blake3_hex, base);
 }
