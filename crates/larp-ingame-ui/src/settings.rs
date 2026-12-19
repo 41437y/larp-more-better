@@ -69,9 +69,15 @@ pub enum SettingId {
     BootHint,
     MenuStyle,
     PadChord,
+    FirstPerson,
+    FirstPersonAim,
+    FirstPersonCycle,
+    FirstPersonFov,
+    FirstPersonFovIronsight,
+    FirstPersonFovVehicle,
 }
 
-pub const SETTING_COUNT: usize = 21;
+pub const SETTING_COUNT: usize = 27;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -96,6 +102,12 @@ impl SettingId {
         SettingId::BootHint,
         SettingId::MenuStyle,
         SettingId::PadChord,
+        SettingId::FirstPerson,
+        SettingId::FirstPersonAim,
+        SettingId::FirstPersonCycle,
+        SettingId::FirstPersonFov,
+        SettingId::FirstPersonFovIronsight,
+        SettingId::FirstPersonFovVehicle,
     ];
 
     pub fn index(self) -> usize {
@@ -475,6 +487,96 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
             "On: Start+Select also opens it, with a short wait on each press.",
         ],
     },
+    SettingSpec {
+        id: SettingId::FirstPerson,
+        label: "First-Person View",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: [
+            "The view from the character's eyes, on foot and driving.",
+            "F7 switches it too. Game build 1.0.2.1 only.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::FirstPersonAim,
+        label: "First-Person Aim",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Classic", "Ironsight", "Remember"],
+        default: 0,
+        blurb: [
+            "How each aim starts on foot: assisted, precise (ironsight),",
+            "or the mode your last aim ended in. Never in a vehicle.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::FirstPersonCycle,
+        label: "First Person in Camera Cycle",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: [
+            "View goes through the game's three cameras, then first person.",
+            "Needs View set to change the camera in the game's options.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::FirstPersonFov,
+        label: "First-Person FOV",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &["Game's", "70°", "71°", "72°", "73°", "74°", "75°", "76°", "77°", "78°", "79°", "80°", "81°", "82°", "83°", "84°", "85°", "86°", "87°", "88°", "89°", "90°", "91°", "92°", "93°", "94°", "95°", "96°", "97°", "98°", "99°", "100°", "101°", "102°", "103°", "104°", "105°", "106°", "107°", "108°", "109°", "110°", "111°", "112°", "113°", "114°", "115°", "116°", "117°", "118°", "119°", "120°"],
+        default: 0,
+        blurb: [
+            "First person on foot: horizontal field of view at 16:9.",
+            "Game's leaves the game's own; zoom still works.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::FirstPersonFovIronsight,
+        label: "Ironsight FOV",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &["Game's", "40°", "42°", "44°", "46°", "48°", "50°", "52°", "54°", "56°", "58°", "60°", "62°", "64°", "66°", "68°", "70°", "72°", "74°", "76°", "78°", "80°", "82°", "84°", "86°", "88°", "90°", "92°", "94°", "96°", "98°", "100°", "102°", "104°", "106°", "108°", "110°", "112°", "114°", "116°", "118°", "120°"],
+        default: 0,
+        blurb: [
+            "First person in precise aim: the view the aim zooms from.",
+            "Lower zooms in more; Game's follows the general FOV.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::FirstPersonFovVehicle,
+        label: "Vehicle FOV",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &["Game's", "70°", "71°", "72°", "73°", "74°", "75°", "76°", "77°", "78°", "79°", "80°", "81°", "82°", "83°", "84°", "85°", "86°", "87°", "88°", "89°", "90°", "91°", "92°", "93°", "94°", "95°", "96°", "97°", "98°", "99°", "100°", "101°", "102°", "103°", "104°", "105°", "106°", "107°", "108°", "109°", "110°", "111°", "112°", "113°", "114°", "115°", "116°", "117°", "118°", "119°", "120°"],
+        default: 0,
+        blurb: [
+            "First person in a vehicle: horizontal field of view at 16:9.",
+            "Game's follows the general FOV.",
+        ],
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -615,7 +717,7 @@ mod tests {
         for tab in Tab::ALL {
             for advanced in [false, true] {
                 let rows = Rows::for_tab(tab, advanced);
-                assert!(!rows.is_empty() && rows.len() <= 10, "{tab:?} {advanced}");
+                assert!(!rows.is_empty() && rows.len() <= 12, "{tab:?} {advanced}");
             }
         }
         assert_eq!(Rows::for_tab(Tab::Quick, false).len(), 10);
