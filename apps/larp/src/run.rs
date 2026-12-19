@@ -375,6 +375,8 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // AMER's RT tune: the 300 m BVH clamp, and Tier A with LARP_TIER_A_TUNE=1.
+    crate::hooks::pongo_rt_tune(&hash, image.base());
     // First-person aim (F10): the listener of the title's aim state changes.
     larp_hle::modules::gameinput::install_first_person_aim(&hash, image.base());
     // Null-vtable child entity guard (0xC0000005 read 0x28; LARP_CHILD_GUARD=0 disables).
