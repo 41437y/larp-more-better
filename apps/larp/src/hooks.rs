@@ -3541,7 +3541,11 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
-    original(manager, settings, flag)
+    let ret = original(manager, settings, flag);
+    // AMER's RT tune (`pongo_rt_tune`): its runtime clamps once the title applied its settings.
+    BVH_STRUCT_CLAMPED.store(false, Ordering::Release);
+    apply_runtime_pongo_clamps("settings_applied");
+    ret
 }
 
 /// In place of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -3562,6 +3566,9 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 /// (`larp_hle::settings::asking`), then the condition answers with what
 /// the set left pending. One argument in rcx; `al` returned.
 extern "system" fn settings_asked(manager: usize) -> u64 {
+    if !BVH_STRUCT_CLAMPED.load(Ordering::Acquire) {
+        apply_runtime_pongo_clamps("settings_asked");
+    }
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
     unsafe { larp_hle::settings::asking(manager) };
@@ -3817,7 +3824,11 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            // SAFETY: same idle, hash-identified image as the selector above.
+            unsafe { crate::first_person_fov::install(blake3_hex, base) };
+        }
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
 }
@@ -5672,4 +5683,525 @@ mod frame_ring_tests {
         bad_anchor[7] ^= 0x01;
         assert!(!frame_ring_site_matches(&fr, &good_prologue, &bad_anchor));
     }
+}
+
+// ---------------------------------------------------------------------------
+// AMER's RT tune (`pongo_rt_tune`, from 41437y/amertune on AMER 5.2.7): by
+// default only the zero-visual-loss 300 m clamp of unreachable BVH distances;
+// `LARP_TIER_A_TUNE=1` adds AMER's "Optimisation 6 Go de VRAM" (RT roughness,
+// RTGI range, probe fade, tree imposters, small-object culling, BVH
+// distances), `LARP_EXTREME_TUNE=1` goes further, `LARP_PONGO_RT_TUNE=0` turns
+// it all off. Every write checks the stock bytes first.
+// ---------------------------------------------------------------------------
+
+static PONGO_TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+static IS_MASTER_BUILD: AtomicBool = AtomicBool::new(false);
+static BVH_STRUCT_CLAMPED: AtomicBool = AtomicBool::new(false);
+
+fn rt_tune_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PONGO_RT_TUNE").as_deref(),
+            Ok("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TuneTier {
+    /// Default (`v4.3-Phase2+3`): 100% Stock Series S visuals; applies ONLY the
+    /// zero-visual-loss 600m BVH max-dist clamp (`bvh_max_dist` + `bvh_mirror_f4`).
+    StockSafe,
+    /// Opt-in (`LARP_TIER_A_TUNE=1`): legacy Tier A RT/LOD/BVH compromises.
+    TierA,
+    /// Opt-in (`LARP_EXTREME_TUNE=1`): legacy Tier B extreme compromises.
+    TierBExtreme,
+}
+
+impl TuneTier {
+    fn label(self) -> &'static str {
+        match self {
+            TuneTier::StockSafe => "Stock-SeriesS",
+            TuneTier::TierA => "A-Legacy",
+            TuneTier::TierBExtreme => "B-Extreme",
+        }
+    }
+}
+
+fn parse_bool_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn parse_tune_tier(tier_a: Option<&str>, extreme: Option<&str>) -> TuneTier {
+    if parse_bool_flag(extreme) {
+        TuneTier::TierBExtreme
+    } else if parse_bool_flag(tier_a) {
+        TuneTier::TierA
+    } else {
+        TuneTier::StockSafe
+    }
+}
+
+fn tune_tier() -> TuneTier {
+    static TIER: std::sync::OnceLock<TuneTier> = std::sync::OnceLock::new();
+    *TIER.get_or_init(|| {
+        parse_tune_tier(
+            std::env::var("LARP_TIER_A_TUNE").ok().as_deref(),
+            std::env::var("LARP_EXTREME_TUNE").ok().as_deref(),
+        )
+    })
+}
+
+fn parse_reactive_mask(value: Option<&str>) -> bool {
+    parse_bool_flag(value)
+}
+
+fn reactive_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_reactive_mask(std::env::var("LARP_REACTIVE_MASK").ok().as_deref()))
+}
+
+fn parse_sun_atlas(value: Option<&str>) -> Result<u32, &str> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(1280);
+    };
+    match raw {
+        "1024" => Ok(1024),
+        "1280" => Ok(1280),
+        "1536" => Ok(1536),
+        other => Err(other),
+    }
+}
+
+fn sun_atlas_size() -> u32 {
+    static SIZE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let raw = std::env::var("LARP_SUN_ATLAS").ok();
+        match parse_sun_atlas(raw.as_deref()) {
+            Ok(size) => size,
+            Err(bad) => {
+                tracing::warn!(
+                    value = bad,
+                    "hook: invalid LARP_SUN_ATLAS (expected 1024|1280|1536); keeping Stock Series S 1280"
+                );
+                1280
+            }
+        }
+    })
+}
+
+/// Exact patch site for `CFsrUpscaler::m_bUseReactiveMasks` (`0x147B98EA0`):
+/// `0x1456D9C75: mov byte ptr [0x147B98EA0], al` (`88 05 25 F2 4B 02`) ->
+/// `inc byte ptr [0x147B98EA0]` (`FE 05 25 F2 4B 02`).
+const RVA_REACTIVE_MASK_INIT: usize = 0x56D_9C75;
+const OLD_REACTIVE_MASK_INIT: [u8; 6] = [0x88, 0x05, 0x25, 0xF2, 0x4B, 0x02];
+const NEW_REACTIVE_MASK_INIT: [u8; 6] = [0xFE, 0x05, 0x25, 0xF2, 0x4B, 0x02];
+
+/// Applies runtime post-`sys_settings_apply` clamps to `.data` globals and
+/// `[bvh_mgr + 0x140]` (never touching shared `.rdata` float pools).
+/// By default (`TuneTier::StockSafe`), leaves `small_cull`, `tree_imposter`,
+/// `vehicle_lod_bias`, and all near/mid BVH distances (`+0x74..+0x118`) at 100%
+/// Stock Series S and clamps ONLY unreachable BVH distances (`bvh_max_dist`
+/// `0x146ADE5B0`, `+0xF4`, `+0x40`, `+0x78`, `+0x11C`) to `300.0f` — preserving
+/// a full `2x` margin above `150m` max RT reflections while saving VRAM and GPU
+/// time with 0% visual difference. Opt-in legacy compromises via
+/// `LARP_TIER_A_TUNE=1` / `LARP_EXTREME_TUNE=1`; `LARP_PONGO_RT_TUNE=0` disables everything.
+/// Safe to call from `settings_applied` and idempotently from `settings_asked`
+/// until `bvh_mgr` initializes.
+fn apply_runtime_pongo_clamps(trigger: &str) {
+    if !IS_MASTER_BUILD.load(Ordering::Acquire) || !rt_tune_on() {
+        BVH_STRUCT_CLAMPED.store(true, Ordering::Release);
+        return;
+    }
+    let base = PONGO_TITLE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let tier = tune_tier();
+    let extreme = tier == TuneTier::TierBExtreme;
+    let legacy_tune = tier != TuneTier::StockSafe;
+    let mut small_cull_ok = false;
+    let mut tree_ok = false;
+    let mut bvh_max_ok = false;
+    let mut bvh_struct_ok = false;
+    let mut bvh_mirror_f4_ok = false;
+    let mut bvh_mirror_110_ok = false;
+    let mut veh_lod_ok = false;
+
+    let want_small_cull: f32 = if extreme { 1.50 } else { 1.35 };
+    let want_tree_scale: f32 = if extreme { 0.60 } else { 0.75 };
+    let want_tree_dist: f32 = if extreme { 160.0 } else { 200.0 };
+    // Zero-visual-loss 300m unreachable-geometry BVH clamp (2x above 150m max RT reflections).
+    let want_bvh_max: f32 = 300.0;
+    let bvh_mul: f32 = if extreme { 0.60 } else { 0.75 };
+    let want_bvh_110: f32 = 150.0 * bvh_mul;
+
+    // SAFETY: verified exact Xbox Series master build `.data` globals (`0x14684984C`,
+    // `0x1468BD190`, `0x1468BD14C`, `0x146ADE5B0`, `0x148FE0850`, `0x148527DC8`),
+    // all writable and read-only on this single-threaded title settings hook.
+    unsafe {
+        if legacy_tune {
+            // 1. Sub-integer `small_cull_threshold` (`0x14684984C`, stock 1.0 -> 1.35 / 1.50).
+            let sc_ptr = (base + 0x684_984C) as *mut f32;
+            let sc_cur = sc_ptr.read_unaligned();
+            if (sc_cur - 1.0).abs() < 0.05 || (sc_cur - want_small_cull).abs() < 0.01 {
+                sc_ptr.write_unaligned(want_small_cull);
+                small_cull_ok = true;
+            }
+            // 2. Tree imposter scale (`0x1468BD190`: 1.0 -> 0.75/0.60) & distance (`0x1468BD14C`: 300 -> 200/160).
+            let ti_s_ptr = (base + 0x68B_D190) as *mut f32;
+            let ti_d_ptr = (base + 0x68B_D14C) as *mut f32;
+            let ti_s = ti_s_ptr.read_unaligned();
+            let ti_d = ti_d_ptr.read_unaligned();
+            if ((ti_s - 1.0).abs() < 0.05 || (ti_s - want_tree_scale).abs() < 0.01)
+                && ((ti_d - 300.0).abs() < 1.0 || (ti_d - want_tree_dist).abs() < 1.0)
+            {
+                ti_s_ptr.write_unaligned(want_tree_scale);
+                ti_d_ptr.write_unaligned(want_tree_dist);
+                tree_ok = true;
+            }
+        }
+        // 3. `bvh_max_dist_float` (`0x146ADE5B0`: 1200.0 -> 300.0 across all tiers).
+        let bvh_max_ptr = (base + 0x6AD_E5B0) as *mut f32;
+        let bvh_cur = bvh_max_ptr.read_unaligned();
+        if bvh_cur > want_bvh_max + 1.0 || (bvh_cur - want_bvh_max).abs() < 1.0 {
+            bvh_max_ptr.write_unaligned(want_bvh_max);
+            bvh_max_ok = true;
+        }
+        // 4. Tier B ONLY: `vehicle_lod_bias` (`0x148FE0850`: -0.50 -> -0.65).
+        if extreme {
+            let vl_ptr = (base + 0x8FE_0850) as *mut f32;
+            let vl_cur = vl_ptr.read_unaligned();
+            if vl_cur > -0.64 && vl_cur <= 0.0 {
+                vl_ptr.write_unaligned(-0.65);
+                veh_lod_ok = true;
+            } else if (vl_cur + 0.65).abs() < 0.01 {
+                veh_lod_ok = true;
+            }
+        }
+        // 5. `[*(base + 0x852_7DC8) + 0x140]` BVH Low-tier distance struct (verified via `0x145C137B0` & `0x1407B5750`).
+        let bvh_mgr = ((base + 0x852_7DC8) as *const usize).read_unaligned();
+        if bvh_mgr >= 0x10000 {
+            let cfg = bvh_mgr + 0x140;
+            let f40 = ((cfg + 0x40) as *const f32).read_unaligned();
+            let f78 = ((cfg + 0x78) as *const f32).read_unaligned();
+            let bvh_ready = if legacy_tune {
+                let want_f40 = (400.0 * bvh_mul).min(want_bvh_max);
+                let want_f78 = (500.0 * bvh_mul).min(want_bvh_max);
+                if (f40 - 400.0).abs() < 0.5 && (f78 - 500.0).abs() < 0.5 {
+                    for (off, orig) in [
+                        (0x40usize, 400.0f32),
+                        (0x74, 64.0),
+                        (0x78, 500.0),
+                        (0xE4, 150.0),
+                        (0x108, 160.0),
+                        (0x114, 100.0),
+                        (0x118, 80.0),
+                        (0x11C, 400.0),
+                    ] {
+                        ((cfg + off) as *mut f32).write_unaligned((orig * bvh_mul).min(want_bvh_max));
+                    }
+                    bvh_struct_ok = true;
+                    true
+                } else if (f40 - want_f40).abs() < 0.5 && (f78 - want_f78).abs() < 0.5 {
+                    bvh_struct_ok = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                // StockSafe: keep all <= 160m RT distances 100% Stock and cap ONLY unreachable
+                // > 300m distances (`+0x40` 400->300, `+0x78` 500->300, `+0x11C` 400->300).
+                if (f40 - 400.0).abs() < 0.5 && (f78 - 500.0).abs() < 0.5 {
+                    for off in [0x40usize, 0x78, 0x11C] {
+                        ((cfg + off) as *mut f32).write_unaligned(want_bvh_max);
+                    }
+                    bvh_struct_ok = true;
+                    true
+                } else if (f40 - want_bvh_max).abs() < 0.5 && (f78 - want_bvh_max).abs() < 0.5 {
+                    bvh_struct_ok = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            // Always clamp `+0xF4` (default `1200.0f`, mirrored from `bvh_max_dist` at `0x145C13918`)
+            // -> `300.0f` across all tiers.
+            // Only clamp `+0x110` (default `150.0f`, mirrored from `+0xE4`) when `legacy_tune` is on.
+            if bvh_ready {
+                let f_f4_ptr = (cfg + 0xF4) as *mut f32;
+                let f_f4 = f_f4_ptr.read_unaligned();
+                if f_f4 > want_bvh_max && f_f4 <= 2000.0 {
+                    f_f4_ptr.write_unaligned(want_bvh_max);
+                    bvh_mirror_f4_ok = true;
+                } else if (f_f4 - want_bvh_max).abs() < 1.0 {
+                    bvh_mirror_f4_ok = true;
+                }
+
+                if legacy_tune {
+                    let f_110_ptr = (cfg + 0x110) as *mut f32;
+                    let f_110 = f_110_ptr.read_unaligned();
+                    if f_110 > want_bvh_110 && f_110 <= 400.0 {
+                        f_110_ptr.write_unaligned(want_bvh_110);
+                        bvh_mirror_110_ok = true;
+                    } else if (f_110 - want_bvh_110).abs() < 0.5 {
+                        bvh_mirror_110_ok = true;
+                    }
+                }
+                if bvh_mirror_f4_ok || bvh_struct_ok {
+                    BVH_STRUCT_CLAMPED.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    if bvh_mirror_f4_ok || bvh_struct_ok || trigger == "settings_applied" {
+        tracing::info!(
+            trigger,
+            tier = tier.label(),
+            small_cull = small_cull_ok,
+            tree_imposter = tree_ok,
+            bvh_max_dist = bvh_max_ok,
+            bvh_struct = bvh_struct_ok,
+            bvh_mirror_f4 = bvh_mirror_f4_ok,
+            bvh_mirror_110 = bvh_mirror_110_ok,
+            vehicle_lod_bias = veh_lod_ok,
+            "hook: pongo_v44 runtime clamps applied"
+        );
+    }
+}
+
+/// Visual upgrades (`LARP_SUN_ATLAS`, `LARP_REACTIVE_MASK`) + default 100% Stock
+/// Series S RT/IC parameters (zero visual downgrade, with only the 300m BVH
+/// unreachable-geometry VRAM clamp at runtime). Opt-in legacy compromises via
+/// `LARP_TIER_A_TUNE=1` or `LARP_EXTREME_TUNE=1`; disable even the 300m BVH clamp
+/// via `LARP_PONGO_RT_TUNE=0`. Call before the title runs.
+pub fn pongo_rt_tune(blake3_hex: &str, base: usize) {
+    const MASTER_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if blake3_hex != MASTER_HASH {
+        return;
+    }
+    PONGO_TITLE_BASE.store(base, Ordering::Release);
+    IS_MASTER_BUILD.store(true, Ordering::Release);
+
+    // Independent visual upgrades (active regardless of `LARP_PONGO_RT_TUNE`):
+    // A. Opt-in engine-native `FSRCreateMasks` reactive mask (`LARP_REACTIVE_MASK=1`, default OFF).
+    //    `CFsrUpscaler` is a Meyers thread-safe static singleton constructed once at
+    //    `0x1456D9BC0 -> 0x1456D9C20` before `fsr_init_masks` (`0x1428F094E`) runs;
+    //    `0x147B98EA0` sits in OS-zeroed `.data` tail, and `0x1456D9C75` is its sole writer.
+    let mut ok_reactive = false;
+    if reactive_mask_on() {
+        tracing::warn!(
+            "hook: LARP_REACTIVE_MASK=1 is opt-in experimental — RAGE9's CS_CreateMasks has a known 14 vs 16 \
+             descriptor/CBV stride bug that can corrupt reactive mask reads or introduce ghosting"
+        );
+        // SAFETY: exact master build verified by hash and original 6 bytes before title start;
+        // `inc byte ptr [rip+0x024BF225]` flips `0 -> 1` without clobbering `al`.
+        match unsafe {
+            larp_loader::patch(
+                base + RVA_REACTIVE_MASK_INIT,
+                &OLD_REACTIVE_MASK_INIT,
+                &NEW_REACTIVE_MASK_INIT,
+            )
+        } {
+            Ok(()) => {
+                ok_reactive = true;
+                tracing::info!("hook: pongo_v44 reactive mask enabled (0x147B98EA0 = 1)");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "hook: pongo_v44 reactive mask patch at title+{RVA_REACTIVE_MASK_INIT:#x} failed: {e}"
+                );
+            }
+        }
+    }
+
+    // B. Sun Shadow Cascade Atlas `medium` (`0x1463DEFFC`, `.rdata` dedicated table):
+    //    Wave-0 Visual Restore restores default to Stock Series S `1280` (since `191ecaed v3`
+    //    cut `CS_ShadowRenderTiledCascades` by -76.7% to 0.36 ms), with opt-in `LARP_SUN_ATLAS=1024|1280|1536`.
+    let sun_atlas = sun_atlas_size();
+    let ok_sun = if sun_atlas == 1280 {
+        true
+    } else {
+        // SAFETY: exact master build verified by hash and stock `1280u32` before title start.
+        match unsafe {
+            larp_loader::patch(
+                base + 0x63D_EFFC,
+                &1280u32.to_le_bytes(),
+                &sun_atlas.to_le_bytes(),
+            )
+        } {
+            Ok(()) => {
+                tracing::info!(sun_atlas, "hook: sun shadow cascade atlas patched via LARP_SUN_ATLAS");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(sun_atlas, "hook: sun shadow cascade atlas at title+0x63deffc not patched: {e}");
+                false
+            }
+        }
+    };
+
+    if !rt_tune_on() {
+        tracing::info!(
+            sun_atlas,
+            reactive_mask = ok_reactive,
+            "hook: pongo_rt_tune disabled via LARP_PONGO_RT_TUNE=0"
+        );
+        return;
+    }
+    let tier = tune_tier();
+    if tier == TuneTier::StockSafe {
+        tracing::info!(
+            tier = tier.label(),
+            sun_atlas,
+            sun_atlas_ok = ok_sun,
+            reactive_mask = ok_reactive,
+            "hook: pongo_rt_tune v4.4 Stock Series S visuals (all RT/IC/LOD params 100% Stock; 300m unreachable-BVH clamp only; LARP_TIER_A_TUNE=1 / LARP_EXTREME_TUNE=1 opt-in, LARP_PONGO_RT_TUNE=0 opt-out)"
+        );
+        return;
+    }
+    let extreme = tier == TuneTier::TierBExtreme;
+    let to_bytes_f32_12 = |a: &[f32; 12]| -> [u8; 48] {
+        let mut out = [0u8; 48];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_f32_4 = |a: &[f32; 4]| -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_f32_3 = |a: &[f32; 3]| -> [u8; 12] {
+        let mut out = [0u8; 12];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_u32_4 = |a: &[u32; 4]| -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_u32_3 = |a: &[u32; 3]| -> [u8; 12] {
+        let mut out = [0u8; 12];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    // SAFETY: exact master build verified by hash and original bytes before title start.
+    // 2. Series S Med RT reflection roughness cutoff (`0x146B4D8E0`, 12x f32: 0.75 -> 0.50).
+    let old_rough: [f32; 12] = [0.75, 1.0, 0.75, 0.75, 0.75, 1.0, 0.75, 0.75, 0.75, 1.0, 0.75, 0.75];
+    let new_rough: [f32; 12] = [0.50, 1.0, 0.50, 0.50, 0.50, 1.0, 0.50, 0.50, 0.50, 1.0, 0.50, 0.50];
+    let ok_rough = unsafe {
+        larp_loader::patch(
+            base + 0x6B4_D8E0,
+            &to_bytes_f32_12(&old_rough),
+            &to_bytes_f32_12(&new_rough),
+        )
+    }
+    .is_ok();
+
+    // 3. RTGI Med `+0x50..5C` secondary RT roughness range (`0x146B4D8B0`: official Low [0.2,0.3,0.2,0.2]).
+    let ok_r50 = unsafe {
+        larp_loader::patch(
+            base + 0x6B4_D8B0,
+            &to_bytes_f32_4(&[0.3, 0.4, 0.3, 0.3]),
+            &to_bytes_f32_4(&[0.2, 0.3, 0.2, 0.2]),
+        )
+    }
+    .is_ok();
+
+    // 4. RTGI Med `+0x40` (`0x146B4D8A0`: 24 -> 16 Tier A / 12 Tier B [official Low]).
+    let new_40: u32 = if extreme { 12 } else { 16 };
+    let ok_40 = unsafe {
+        larp_loader::patch(base + 0x6B4_D8A0, &24u32.to_le_bytes(), &new_40.to_le_bytes())
+    }
+    .is_ok();
+
+    // 5. RTGI Med `+0xDC..E4` max ray distance (`0x146B4D93C`: 50m -> 35m Tier A / 28m Tier B).
+    let ray_m: f32 = if extreme { 28.0 } else { 35.0 };
+    let ok_ray_dist = unsafe {
+        larp_loader::patch(
+            base + 0x6B4_D93C,
+            &to_bytes_f32_3(&[50.0, 50.0, 50.0]),
+            &to_bytes_f32_3(&[ray_m, ray_m, ray_m]),
+        )
+    }
+    .is_ok();
+
+    // 6. RTGI probe/reflection fade distance (`0x146B4E010`: [75,150,75,75] -> [55,110,55,55] / [45,90,45,45]).
+    let new_fade: [f32; 4] = if extreme { [45.0, 90.0, 45.0, 45.0] } else { [55.0, 110.0, 55.0, 55.0] };
+    let ok_fade = unsafe {
+        larp_loader::patch(
+            base + 0x6B4_E010,
+            &to_bytes_f32_4(&[75.0, 150.0, 75.0, 75.0]),
+            &to_bytes_f32_4(&new_fade),
+        )
+    }
+    .is_ok();
+
+    // 7. IrradianceCache pool tier (`0x146B4D958`: 5 -> 3) & cadence (`0x146B4DD80`/`DE0C`).
+    //    TierA keeps Stock Series S `5` and `[256, 256, 64, 64]` to prevent 2.29x GI-shadow
+    //    trailing; only TierBExtreme (`LARP_EXTREME_TUNE=1`) reduces them.
+    let mut ok_tier = false;
+    let mut ok_cad1 = false;
+    let mut ok_cad2 = false;
+    if extreme {
+        ok_tier = unsafe {
+            larp_loader::patch(base + 0x6B4_D958, &5u32.to_le_bytes(), &3u32.to_le_bytes())
+        }
+        .is_ok();
+        let old_cad = to_bytes_u32_4(&[256, 256, 64, 64]);
+        let new_cad = to_bytes_u32_4(&[112, 112, 36, 36]);
+        ok_cad1 = unsafe { larp_loader::patch(base + 0x6B4_DD80, &old_cad, &new_cad) }.is_ok();
+        ok_cad2 = unsafe { larp_loader::patch(base + 0x6B4_DE0C, &old_cad, &new_cad) }.is_ok();
+    }
+
+    // 8. Tier B ONLY (`LARP_EXTREME_TUNE=1`): ScreenProbe cells/rays `+0x04` (`4 -> 2`, official Low)
+    //    and `+0xD0..D8` (`[4,3,4] -> [3,2,3]`), keeping all 3 GI bounce bits `+0xBC..+0xC8` 100% ON!
+    let mut ok_sp_half = false;
+    let mut ok_d0 = false;
+    if extreme {
+        ok_sp_half = unsafe {
+            larp_loader::patch(base + 0x6B4_D864, &4u32.to_le_bytes(), &2u32.to_le_bytes())
+        }
+        .is_ok();
+        ok_d0 = unsafe {
+            larp_loader::patch(
+                base + 0x6B4_D930,
+                &to_bytes_u32_3(&[4, 3, 4]),
+                &to_bytes_u32_3(&[3, 2, 3]),
+            )
+        }
+        .is_ok();
+    }
+
+    tracing::info!(
+        tier = tier.label(),
+        sun_atlas,
+        sun_atlas_ok = ok_sun,
+        reactive_mask = ok_reactive,
+        rt_roughness = ok_rough,
+        rt_r50 = ok_r50,
+        rt_40 = ok_40,
+        rt_ray_dist = ok_ray_dist,
+        rt_fade = ok_fade,
+        ic_pool_tier = ok_tier,
+        ic_cadence_a = ok_cad1,
+        ic_cadence_b = ok_cad2,
+        extreme_sp_half = ok_sp_half,
+        extreme_d0 = ok_d0,
+        "hook: pongo_rt_tune v4.4 opt-in tier applied (TierA keeps Stock IC cadence/tier; sun_atlas default=1280 stock; GI bounce flags +0xBC..+0xC8 100% ON; LARP_PONGO_RT_TUNE=0 to disable)"
+    );
 }

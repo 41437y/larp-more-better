@@ -6,7 +6,8 @@
 //! textures / budget), what of the card's memory each of the layer's pools holds
 //! (`crate::hostmem`), and the host pipelines made and being made. F9 (`larp_hle`'s gameinput)
 //! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
-//! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
+//! and the 1 % low), medium (this panel, as text) and off. F12 shows or hides, apart, the counter
+//! of the frames shown (`super::painted::screen`). Shown from the start with
 //! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
 //! beside it.
 //!
@@ -25,6 +26,9 @@ pub enum Size {
     Medium = 2,
 }
 
+/// How many sizes F9 goes through.
+const SIZES: u32 = 3;
+
 impl Size {
     pub fn from_setting(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -35,7 +39,7 @@ impl Size {
     }
 
     pub fn of(n: u32) -> Size {
-        match n % 3 {
+        match n % SIZES {
             1 => Size::Small,
             2 => Size::Medium,
             _ => Size::Off,
@@ -43,7 +47,7 @@ impl Size {
     }
 }
 
-/// Presses of F9 so far (the size is this modulo 3, [`Size::of`]), with the environment's start
+/// Presses of F9 so far (the size is this modulo [`SIZES`], [`Size::of`]), with the environment's start
 /// size; [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
@@ -62,6 +66,56 @@ fn toggles() -> u32 {
 /// The panel's size now.
 pub fn size() -> Size {
     Size::of(toggles())
+}
+
+/// The counter of the frames shown (`super::painted::screen`), F12's, apart from F9's sizes:
+/// 0 hidden, 1 shown, [`UNREAD`] until the environment was read (`LARP_PERF_OVERLAY=screen` or
+/// `LARP_SHOWN_COUNTER=1` show it from the start). Neither F9's panel nor the in-game HUD shows
+/// with it.
+static COUNTER: AtomicU32 = AtomicU32::new(UNREAD);
+
+/// Whether the counter of the frames shown is shown.
+pub fn counter_shown() -> bool {
+    let c = COUNTER.load(Ordering::Acquire);
+    if c != UNREAD {
+        return c == 1;
+    }
+    let overlay = std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase();
+    let start = matches!(overlay.as_str(), "screen" | "shown")
+        || std::env::var("LARP_SHOWN_COUNTER").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+    if COUNTER.compare_exchange(UNREAD, u32::from(start), Ordering::AcqRel, Ordering::Acquire).is_ok() && start {
+        super::painted::counter(true);
+        super::ingame::hide_hud(true);
+    }
+    COUNTER.load(Ordering::Acquire) == 1
+}
+
+/// Shows or hides the counter of the frames shown; showing it hides F9's panel and the in-game
+/// HUD, hiding it gives the HUD back.
+fn set_counter(on: bool) {
+    counter_shown();
+    if on && size() != Size::Off {
+        set_size(Size::Off);
+    }
+    {
+        let _sampler = sampler::lock();
+        COUNTER.store(u32::from(on), Ordering::Release);
+        super::painted::counter(on);
+    }
+    if !classic_pinned() {
+        super::ingame::hide_hud(on);
+    }
+}
+
+/// Whether F12 is held, as last seen.
+static COUNTER_HELD: AtomicBool = AtomicBool::new(false);
+
+/// F12 seen held or not (Ctrl+F12 is the bug bundle's): a press shows or hides the counter of
+/// the frames shown.
+pub fn counter_key(held: bool) {
+    if COUNTER_HELD.swap(held, Ordering::AcqRel) != held && held && !bench() && !super::ingame::bench() {
+        set_counter(!counter_shown());
+    }
 }
 
 /// Whether F9 is held, as last seen.
@@ -90,6 +144,9 @@ pub fn key(held: bool, shift: bool) {
     }
     if classic_pinned() {
         toggle_classic_pinned();
+    }
+    if counter_shown() {
+        set_counter(false);
     }
     if !super::ingame::cycle_hud() {
         toggle();
@@ -129,6 +186,8 @@ fn poll_key() {
         if !bench() {
             crate::hdrshot::key_state(down(0x7A));
         }
+        // F12 alone: the counter of the frames shown (Ctrl+F12 stays the bug bundle's).
+        counter_key(down(0x7B) && ![0x11, 0xA2, 0xA3].into_iter().any(down));
     }
 }
 
@@ -148,7 +207,9 @@ pub(super) fn classic_pinned() -> bool {
 }
 
 pub(super) fn ingame_owns_corner() -> bool {
-    super::ingame::usable() && !classic_pinned()
+    // (F12's counter of the frames shown takes the corner back while it shows: the in-game HUD
+    // hides then, and the corner's painted picture is the counter's.)
+    super::ingame::usable() && !classic_pinned() && !counter_shown()
 }
 
 fn yields_to_ingame() -> bool {
@@ -167,6 +228,9 @@ const POLL_EVERY_MS: u64 = 50;
 /// The next size: small, medium, off, and small again.
 pub fn toggle() {
     toggles();
+    if counter_shown() {
+        set_counter(false);
+    }
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let _sampler = sampler::lock();
@@ -183,8 +247,16 @@ pub fn set_size(size: Size) {
         return;
     }
     let t = toggles();
+    if size != Size::Off && counter_shown() {
+        // (Not shown together: the menu's size hides the counter of the frames shown.)
+        COUNTER.store(0, Ordering::Release);
+        super::painted::counter(false);
+        if !classic_pinned() {
+            super::ingame::hide_hud(false);
+        }
+    }
     let _sampler = sampler::lock();
-    let ahead = (size as u32 + 3 - t % 3) % 3;
+    let ahead = (size as u32 + SIZES - t % SIZES) % SIZES;
     TOGGLES.store(t + ahead, Ordering::Release);
     if size == Size::Off {
         super::hide_corner();
@@ -195,8 +267,8 @@ pub fn set_size(size: Size) {
 /// Sessions of the panel so far: one more each time it shows after being off, so that its history
 /// starts anew then but not from size to size.
 fn session(t: u32) -> u32 {
-    // Each round of three presses is one session; the start size counts as the first round's.
-    t / 3
+    // Each round of presses is one session; the start size counts as the first round's.
+    t / SIZES
 }
 
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
@@ -259,6 +331,11 @@ pub(crate) fn busy_share() -> Option<f32> {
 #[inline(never)]
 pub(crate) fn frame() {
     poll_key();
+    if counter_shown() {
+        // (The counter of the frames shown is painted: its record is `painted::screen`'s.)
+        super::painted::screen_frame();
+        return;
+    }
     if bench() || !yields_to_ingame() {
         sampler::frame();
     }

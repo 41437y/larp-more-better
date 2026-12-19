@@ -153,8 +153,19 @@ fn link(id: SettingId) -> Link {
         },
         SettingId::DsTriggers => Link::Kept { key: "ds_triggers", var: Some("LARP_DS_TRIGGERS"), values: &["0", "1"], takes: Takes::Now },
         SettingId::DsHaptics => Link::Kept { key: "ds_haptics", var: Some("LARP_DS_HAPTICS"), values: &["0", "1"], takes: Takes::Now },
+        SettingId::FirstPersonAim => Link::Opt { key: "first_person_aim", picks: &["Classic", "Ironsight", "Remember"] },
+        SettingId::FirstPersonCycle => Link::Opt { key: "first_person_cycle", picks: &["off", "on"] },
+        SettingId::FirstPersonFov => Link::Opt { key: "first_person_fov", picks: FOV_PICKS },
+        SettingId::FirstPersonFovIronsight => Link::Opt { key: "first_person_fov_ironsight", picks: IRONSIGHT_PICKS },
+        SettingId::FirstPersonFovVehicle => Link::Opt { key: "first_person_fov_vehicle", picks: FOV_PICKS },
     }
 }
+
+/// The first-person FOV rows' picks: the game's own (none), then each whole degree the
+/// settings offer (`larp_game::settings`'s `first_person_fov`).
+const FOV_PICKS: &[&str] = &["", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110", "111", "112", "113", "114", "115", "116", "117", "118", "119", "120"];
+/// The ironsight FOV row's picks, as [`FOV_PICKS`] (`first_person_fov_ironsight`).
+const IRONSIGHT_PICKS: &[&str] = &["", "40", "42", "44", "46", "48", "50", "52", "54", "56", "58", "60", "62", "64", "66", "68", "70", "72", "74", "76", "78", "80", "82", "84", "86", "88", "90", "92", "94", "96", "98", "100", "102", "104", "106", "108", "110", "112", "114", "116", "118", "120"];
 
 fn takes(when: When) -> Takes {
     match when {

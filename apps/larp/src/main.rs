@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod first_person_fov;
 #[cfg(windows)]
 mod cpu_guard;
 mod hair;
