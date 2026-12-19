@@ -204,7 +204,9 @@ pub(super) fn classic_pinned() -> bool {
 }
 
 pub(super) fn ingame_owns_corner() -> bool {
-    super::ingame::usable() && !classic_pinned()
+    // (F12's counter of the frames shown takes the corner back while it shows: the in-game HUD
+    // hides then, and the corner's painted picture is the counter's.)
+    super::ingame::usable() && !classic_pinned() && !counter_shown()
 }
 
 fn yields_to_ingame() -> bool {
